@@ -7,6 +7,8 @@ It is designed to be idempotent:
 - Instances already in the target reservation are skipped.
 - Instances already in a different reservation are skipped unless `--replace-existing` is used.
 - `--dry-run` shows what would change without updating any instances.
+- `--node-pool-id` can be repeated to scan multiple node pools in one run.
+- Dry runs tally planned additions for each target capacity reservation.
 
 ## Files
 
@@ -44,6 +46,33 @@ Possible output statuses:
 - `already-in-target` - the instance is already in the correct reservation.
 - `skipped-existing-reservation:<ocid>` - the instance is already in another reservation.
 - `error:<type>:<message>` - the instance failed processing.
+
+At the bottom of a dry run, the script reports how many instances would be added to each configured capacity reservation and the total. Reservations with no planned additions are shown with a count of zero.
+
+## Multiple Node Pools
+
+Repeat `--node-pool-id` for every pool to scan. A repeated duplicate OCID is scanned only once:
+
+```bash
+./add_nodes_to_capacity_reservation.py \
+  --node-pool-id ocid1.nodepool.oc1.iad.pool1... \
+  --node-pool-id ocid1.nodepool.oc1.iad.pool2... \
+  --node-pool-id ocid1.nodepool.oc1.iad.pool3... \
+  --ad-reservation-file ad_reservations.json \
+  --dry-run
+```
+
+Each per-instance output line includes `node_pool=<ocid>` so the source pool remains visible. The same reservation selection rules apply across all pools in the run.
+
+Example dry-run tally:
+
+```text
+Dry-run additions by capacity reservation:
+  ocid1.capacityreservation.oc1.iad.reservation1...: 4
+  ocid1.capacityreservation.oc1.iad.reservation2...: 2
+  ocid1.capacityreservation.oc1.iad.reservation3...: 0
+  Total: 6
+```
 
 ## Single-AD Node Pool
 
@@ -146,4 +175,3 @@ To continue processing other nodes:
 4. Reads each compute instance.
 5. Skips instances already in the correct reservation.
 6. Updates only instances that need to be changed.
-

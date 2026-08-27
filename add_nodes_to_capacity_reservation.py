@@ -9,6 +9,13 @@ Examples:
       --capacity-reservation-id ocid1.capacityreservation... \
       --dry-run
 
+  Dry-run multiple node pools at once:
+    python add_nodes_to_capacity_reservation.py \
+      --node-pool-id ocid1.nodepool.pool1... \
+      --node-pool-id ocid1.nodepool.pool2... \
+      --ad-reservation-file ad_reservations.json \
+      --dry-run
+
   Apply a multi-AD node pool with one reservation per AD:
     python add_nodes_to_capacity_reservation.py \
       --node-pool-id ocid1.nodepool... \
@@ -43,6 +50,7 @@ ACTIVE_NODE_STATES = {"ACTIVE"}
 
 @dataclass(frozen=True)
 class NodeTarget:
+    node_pool_id: str
     instance_id: str
     name: str | None
     availability_domain: str | None
@@ -122,6 +130,7 @@ def get_node_instance_targets(
         availability_domain = getattr(node, "availability_domain", None)
         targets.append(
             NodeTarget(
+                node_pool_id=node_pool_id,
                 instance_id=instance_id,
                 name=getattr(node, "name", None),
                 availability_domain=availability_domain,
@@ -175,19 +184,32 @@ def run(args: argparse.Namespace) -> int:
         return 2
 
     ce_client, compute_client = build_oci_clients(args)
-    targets = get_node_instance_targets(
-        ce_client=ce_client,
-        node_pool_id=args.node_pool_id,
-        default_reservation_id=args.capacity_reservation_id,
-        ad_reservations=ad_reservations,
-        include_inactive_nodes=args.include_inactive_nodes,
-    )
+    node_pool_ids = list(dict.fromkeys(args.node_pool_ids))
+    targets: list[NodeTarget] = []
+    for node_pool_id in node_pool_ids:
+        targets.extend(
+            get_node_instance_targets(
+                ce_client=ce_client,
+                node_pool_id=node_pool_id,
+                default_reservation_id=args.capacity_reservation_id,
+                ad_reservations=ad_reservations,
+                include_inactive_nodes=args.include_inactive_nodes,
+            )
+        )
+
+    dry_run_additions = {
+        reservation_id: 0
+        for reservation_id in ([args.capacity_reservation_id] if args.capacity_reservation_id else ad_reservations.values())
+    }
 
     if not targets:
         print("No matching OKE nodes found.")
+        if args.dry_run:
+            print_dry_run_additions(dry_run_additions)
         return 0
 
     summary: dict[str, int] = {}
+    stopped_early = False
     for target in targets:
         try:
             result = add_instance_to_capacity_reservation(
@@ -200,15 +222,24 @@ def run(args: argparse.Namespace) -> int:
         except Exception as exc:  # noqa: BLE001 - keep per-node failures visible and continue only if requested.
             result = f"error:{type(exc).__name__}:{exc}"
             if not args.continue_on_error:
-                print(format_result(target, result))
-                return 1
+                stopped_early = True
 
-        summary[result.split(":", 1)[0]] = summary.get(result.split(":", 1)[0], 0) + 1
+        result_type = result.split(":", 1)[0]
+        summary[result_type] = summary.get(result_type, 0) + 1
+        if result == "would-update":
+            dry_run_additions[target.target_capacity_reservation_id] = (
+                dry_run_additions.get(target.target_capacity_reservation_id, 0) + 1
+            )
         print(format_result(target, result))
+        if stopped_early:
+            break
 
     print("\nSummary:")
     for key in sorted(summary):
         print(f"  {key}: {summary[key]}")
+
+    if args.dry_run:
+        print_dry_run_additions(dry_run_additions, partial=stopped_early)
 
     return 0 if "error" not in summary else 1
 
@@ -219,15 +250,33 @@ def format_result(target: NodeTarget, result: str) -> str:
     state = target.lifecycle_state or "-"
     return (
         f"{result:45} instance={target.instance_id} "
-        f"name={name} ad={ad} state={state} reservation={target.target_capacity_reservation_id}"
+        f"name={name} node_pool={target.node_pool_id} ad={ad} state={state} "
+        f"reservation={target.target_capacity_reservation_id}"
     )
+
+
+def print_dry_run_additions(additions_by_reservation: dict[str, int], *, partial: bool = False) -> None:
+    heading = "Dry-run additions by capacity reservation"
+    if partial:
+        heading += " (partial; processing stopped after an error)"
+    print(f"\n{heading}:")
+    for reservation_id in sorted(additions_by_reservation):
+        print(f"  {reservation_id}: {additions_by_reservation[reservation_id]}")
+    print(f"  Total: {sum(additions_by_reservation.values())}")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Add OKE node backing compute instances to OCI compute capacity reservations."
     )
-    parser.add_argument("--node-pool-id", required=True, help="OKE node pool OCID.")
+    parser.add_argument(
+        "--node-pool-id",
+        action="append",
+        dest="node_pool_ids",
+        metavar="NODE_POOL_ID",
+        required=True,
+        help="OKE node pool OCID. Repeat to scan multiple node pools in one run.",
+    )
     parser.add_argument(
         "--capacity-reservation-id",
         help="Capacity reservation OCID to use for all nodes. Suitable for single-AD node pools.",
